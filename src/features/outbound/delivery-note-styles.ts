@@ -3,15 +3,14 @@
 // Use per-sheet padding: browser print dialogs can override @page margins
 // with remembered zero margins. Screen previews center the content only.
 export const DELIVERY_NOTE_CSS = `
-              * { margin: 0; padding: 0; box-sizing: border-box; }
+              * { margin: 0; padding: 0; box-sizing: border-box; font-weight: inherit; }
               body {
                 font-family: "Microsoft YaHei", "微软雅黑", sans-serif;
                 font-variant-numeric: tabular-nums;
                 font-size: 12pt;
-                font-weight: 700;
+                font-weight: 500;
                 color: #000;
-                /* Thicken glyphs a bit more for LQ-615K print. */
-                -webkit-text-stroke: 0.65px currentColor;
+                -webkit-text-stroke: 0.25px currentColor;
                 paint-order: stroke fill;
                 padding: 0;
                 margin: 0 auto;
@@ -41,7 +40,6 @@ export const DELIVERY_NOTE_CSS = `
               .print-title {
                 text-align: center;
                 font-size: 24pt;
-                font-weight: 700;
                 margin: 0 0 1.5mm 0;
                 letter-spacing: 2pt;
                 line-height: 1.1;
@@ -52,7 +50,6 @@ export const DELIVERY_NOTE_CSS = `
                 width: 100%;
                 margin-bottom: 0;
                 font-size: 12pt;
-                font-weight: 700;
                 line-height: 1.25;
               }
               .company-left {
@@ -84,7 +81,6 @@ export const DELIVERY_NOTE_CSS = `
                 border-collapse: collapse;
                 margin-top: 0;
                 font-size: 15pt;
-                font-weight: 700;
                 table-layout: fixed;
               }
               .print-table th, .print-table td {
@@ -92,7 +88,6 @@ export const DELIVERY_NOTE_CSS = `
                 padding: 2mm 1.5mm;
                 font-family: inherit;
                 color: #000;
-                font-weight: 700;
               }
               .print-table th {
                 background-color: #fff;
@@ -127,7 +122,6 @@ export const DELIVERY_NOTE_CSS = `
                 height: 11mm;
                 vertical-align: middle;
               }
-              .print-tfoot-strong { font-weight: 700; }
               .print-table tfoot td.print-tfoot-rmb-zh {
                 text-align: left;
                 padding-left: 3mm;
@@ -137,7 +131,6 @@ export const DELIVERY_NOTE_CSS = `
                 width: 100%;
                 margin-top: 2mm;
                 font-size: 11pt;
-                font-weight: 700;
                 color: #000;
               }
               .signature-left {
@@ -164,7 +157,6 @@ export const DELIVERY_NOTE_CSS = `
                 text-align: left;
                 margin-top: 1mm;
                 font-size: 10pt;
-                font-weight: 700;
                 color: #000;
                 line-height: 1.35;
                 overflow-wrap: anywhere;
@@ -173,7 +165,6 @@ export const DELIVERY_NOTE_CSS = `
                 text-align: center;
                 margin-top: 4mm;
                 font-size: 10pt;
-                font-weight: 700;
                 color: #333;
               }
               @media print {
@@ -184,7 +175,6 @@ export const DELIVERY_NOTE_CSS = `
                   -webkit-print-color-adjust: exact;
                   print-color-adjust: exact;
                 }
-                .print-title { font-size: 24pt; font-weight: 700; }
                 .print-page {
                   page-break-inside: avoid;
                   min-height: 139.7mm;
