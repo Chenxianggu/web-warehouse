@@ -8,7 +8,7 @@ import { DatePicker } from "@/components/date-picker";
 import { warehouseLabel, warehouseOptions, type Warehouse } from "@/features/inventory/warehouse";
 import { MaterialCodeCombobox } from "@/components/material-code-combobox";
 import { SearchCombobox } from "@/components/search-combobox";
-import { emptyPurchaseFilter, type PurchaseInput, type PurchaseFilter, type PurchasePage, type PurchaseRecord, type DeliveryRecord } from "@/features/purchase-orders/schema";
+import { deliveryStatus, emptyPurchaseFilter, type PurchaseInput, type PurchaseFilter, type PurchasePage, type PurchaseRecord, type DeliveryRecord } from "@/features/purchase-orders/schema";
 import { listPurchaseOrders, purchaseOptions, savePurchaseOrder, deletePurchaseOrder, addDelivery, deleteDelivery } from "./actions";
 import base from "../consignments/consignments.module.css";
 import styles from "./purchase.module.css";
@@ -52,6 +52,13 @@ export function PurchaseWorkbench({ initial, options, today }: { initial: Purcha
     setDeliveries(row?.deliveries || []); setNewDelivery({ date: "", quantity: "" }); setFormError("");
   }
   function change<K extends keyof PurchaseInput>(key: K, value: PurchaseInput[K]) { setForm((current) => current ? { ...current, [key]: value } : current); }
+  function changeStatus(status: PurchaseInput["status"]) {
+    setForm((current) => current && {
+      ...current,
+      status,
+      arrivalDate: current.status === "finished" && status === "unfinished" && current.arrivalDate <= today ? "" : current.arrivalDate,
+    });
+  }
   async function save(event: React.FormEvent) {
     event.preventDefault(); if (!form || busy) return; setBusy(true); setFormError("");
     try { const result = await savePurchaseOrder(form); if (!result.ok) { setFormError(result.message); return; } toast.success(form.id ? "更新成功" : "添加成功"); setForm(null); const refreshed = await purchaseOptions().catch(() => null); if (refreshed) setCategories(refreshed.categories); load({ ...filterRef.current, page: form.id ? filterRef.current.page : 1 }); } catch { setFormError("保存失败，请重试"); } finally { setBusy(false); }
@@ -115,9 +122,9 @@ export function PurchaseWorkbench({ initial, options, today }: { initial: Purcha
         <label>入库仓库<Select value={form.warehouse} disabled={warehouseLocked} onValueChange={(value) => change("warehouse", value as Warehouse)} aria-label="入库仓库">{warehouseOptions.map((option) => <SelectOption key={option.value} value={option.value}>{option.label}</SelectOption>)}</Select><small>{warehouseLocked ? "已有入库记录，仓库不可修改。" : "整单和分批到货均计入所选仓库。"}</small></label>
         <label>配送日期/方式<input value={form.deliveryInfo} maxLength={255} onChange={(e) => change("deliveryInfo", e.target.value)} placeholder="配送日期或方式" /></label>
         <div className={base.field}><span>供货方 *</span><SearchCombobox required label="供货方" maxLength={255} placeholder="输入供货方/编号搜索" value={form.supplier} onValueChange={(v) => change("supplier", v)} options={supplierOptions} disabled={busy} /></div>
-        <label>到货日期<DatePicker id="purchase-edit-arrival" label="到货日期" value={form.arrivalDate} disabled={busy} onValueChange={(v) => change("arrivalDate", v)} /></label>
+        <label>到货日期<DatePicker id="purchase-edit-arrival" label="到货日期" value={form.arrivalDate} disabled={busy || deliveries.length > 0} onValueChange={(v) => change("arrivalDate", v)} /></label>
         <div className={base.field}><span>货号 *</span><MaterialCodeCombobox value={form.itemCode} onValueChange={(v) => change("itemCode", v)} options={options.materials} label="订货货号" disabled={busy} maxLength={100} /></div>
-        <label>是否已交货<Select value={form.status} onValueChange={(value) => change("status", value as PurchaseInput["status"])} aria-label="是否已交货"><SelectOption value="unfinished">未交货</SelectOption><SelectOption value="finished">已交货</SelectOption></Select></label>
+        <label>是否已交货<Select value={deliveries.length ? deliveryStatus(form.quantity, dueSum, "unfinished") : form.status} disabled={deliveries.length > 0} onValueChange={(value) => changeStatus(value as PurchaseInput["status"])} aria-label="是否已交货"><SelectOption value="unfinished">未交货</SelectOption><SelectOption value="finished">已交货</SelectOption></Select>{deliveries.length > 0 && <small>交货状态由分批到货决定。需要撤回时，请删除对应的到货记录。</small>}</label>
         <div className={base.field}><span>类别</span><SearchCombobox label="类别" maxLength={100} value={form.category} onValueChange={(v) => change("category", v)} placeholder="选择或输入类别" options={categoryOptions} disabled={busy} /></div>
         <label>备注<textarea maxLength={10000} rows={3} value={form.remark} onChange={(e) => change("remark", e.target.value)} /></label>
         <label>数量（吨）<input type="number" min={0} max={999999999.999} step="0.001" value={form.quantity} onChange={(e) => change("quantity", Number(e.target.value))} /></label>
@@ -131,6 +138,22 @@ export function PurchaseWorkbench({ initial, options, today }: { initial: Purcha
         </div>}
       </fieldset>{formError && <p className={base.error} role="alert">{formError}</p>}<div className={base.dialogFooter}><Dialog.Close asChild><button type="button" className={base.secondary} disabled={busy}>取消</button></Dialog.Close><button className={base.primary} disabled={busy}>{busy ? "处理中…" : "保存"}</button></div></form>}
     </Dialog.Content></Dialog.Portal></Dialog.Root>
-    <AlertDialog.Root open={!!confirmation} onOpenChange={(open) => { if (!open && !busy) setConfirmation(null); }}><AlertDialog.Portal><AlertDialog.Overlay className={`${base.overlay} ${styles.confirmOverlay}`} /><AlertDialog.Content className={`${base.confirmDialog} ${styles.confirm}`} onCloseAutoFocus={confirmation?.kind === "order" ? restoreFocus : undefined}><AlertDialog.Title>{confirmation?.kind === "delivery" ? "删除到货记录" : "删除订货记录"}</AlertDialog.Title><AlertDialog.Description>{confirmation?.kind === "delivery" ? `确定删除 ${confirmation.row.deliveryDate} 的 ${tons(confirmation.row.quantity)} 吨到货记录？对应入库记录和库存会一并冲减。` : `确定删除订货记录（货号：${confirmation?.row.itemCode}）？已入库的货物保留在库存中。`}</AlertDialog.Description><div className={base.dialogFooter}><AlertDialog.Cancel asChild><button className={base.secondary} disabled={busy}>取消</button></AlertDialog.Cancel><button className={base.danger} disabled={busy} onClick={confirmDelete}>{busy ? "删除中…" : "确定删除"}</button></div></AlertDialog.Content></AlertDialog.Portal></AlertDialog.Root>
+    <AlertDialog.Root open={!!confirmation} onOpenChange={(open) => { if (!open && !busy) setConfirmation(null); }}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className={`${base.overlay} ${styles.confirmOverlay}`} />
+        <AlertDialog.Content className={`${base.confirmDialog} ${styles.confirm}`} onCloseAutoFocus={confirmation?.kind === "order" ? restoreFocus : undefined}>
+          <AlertDialog.Title>{confirmation?.kind === "delivery" ? "删除到货记录" : "删除订货记录"}</AlertDialog.Title>
+          <AlertDialog.Description>
+            {confirmation?.kind === "delivery" && `确定删除 ${confirmation.row.deliveryDate} 的 ${tons(confirmation.row.quantity)} 吨到货记录？对应入库记录和库存会一并冲减。`}
+            {confirmation?.kind === "order" && <>
+              确定删除货号为 {confirmation.row.itemCode} 的订货记录？
+              {confirmation.row.effectiveStatus === "finished" && "对应的入库记录将一并删除，库存会扣减。"}
+              {confirmation.row.effectiveStatus === "unfinished" && confirmation.row.deliveries.some((delivery) => delivery.synced) && "已到货批次的库存会保留。"}
+            </>}
+          </AlertDialog.Description>
+          <div className={base.dialogFooter}><AlertDialog.Cancel asChild><button className={base.secondary} disabled={busy}>取消</button></AlertDialog.Cancel><button className={base.danger} disabled={busy} onClick={confirmDelete}>{busy ? "删除中…" : "确定删除"}</button></div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
   </div>;
 }

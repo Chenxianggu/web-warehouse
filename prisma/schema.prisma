@@ -123,6 +123,7 @@ model InboundRecord {
   code             String   @db.VarChar(100)
   name             String   @db.VarChar(255)
   packCount        Decimal  @map("pack_count") @db.Decimal(12, 2)
+  originalPackCount Decimal? @map("original_pack_count") @db.Decimal(12, 2)
   warehouse        Warehouse @default(MAIN)
   inboundUnitPrice Decimal? @map("inbound_unit_price") @db.Decimal(14, 4)
   taxIncluded      Boolean  @default(false) @map("tax_included")

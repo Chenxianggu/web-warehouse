@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { getPrisma } from "../src/server/db";
 import { persistCustomerOrder, readCustomerOrders } from "../src/server/customer-orders";
 import { shipCustomerOrder, unshipCustomerOrder } from "../src/server/outbound-orders";
-import { persistPurchaseOrder, readPurchaseOrders, addPurchaseDelivery, removePurchaseDelivery } from "../src/server/purchase-orders";
+import { persistPurchaseOrder, readPurchaseOrders, addPurchaseDelivery, removePurchaseDelivery, removePurchaseOrder } from "../src/server/purchase-orders";
 import { emptyPurchaseFilter } from "../src/features/purchase-orders/schema";
 import { summarizeStock } from "../src/features/inventory/stock";
 
@@ -14,6 +14,8 @@ test("receipts, whole and scheduled purchase arrivals, shipments and reversals s
   const marker = `whtest-${randomUUID().slice(0, 12)}`;
   const code = marker + "-A";
   const absent = marker + "-B";
+  const fifoCode = marker + "-C";
+  const correctedCode = marker + "-D";
   const filter = { ...emptyPurchaseFilter, supplier: marker };
   const purchase = { id: null, updatedAt: null, orderDate: "2098-01-01", supplier: marker, itemCode: code, category: "", quantity: 2, unitPrice: 8000, taxIncluded: false, warehouse: "HONGHAI", remittanceInCompany: "", remittanceOutCompany: "", remittanceDate: "", arrivalDate: "", deliveryInfo: "", status: "unfinished", remark: "" };
   const order = { id: null, customerCode: marker, customerName: marker, receiver: "自提", orderDate: "2098-01-01", deductFutures: false, warehouse: "HONGHAI", items: [{ code, name: "测试塑料", packCount: 70, unitPrice: 8000, remark: "" }] };
@@ -24,6 +26,7 @@ test("receipts, whole and scheduled purchase arrivals, shipments and reversals s
   }
   try {
     await db.material.create({ data: { code, name: "测试塑料", packsPerTon: 50 } });
+    await db.material.create({ data: { code: correctedCode, name: "改正货号", packsPerTon: 60 } });
     // Old clients and historical data keep the original warehouse default.
     await db.inboundRecord.create({ data: { code, name: code, packCount: 200 } });
     await db.inboundRecord.create({ data: { code, name: code, packCount: 50, warehouse: "HONGHAI" } });
@@ -60,6 +63,20 @@ test("receipts, whole and scheduled purchase arrivals, shipments and reversals s
     const move = await persistPurchaseOrder({ ...row, warehouse: "MAIN" });
     assert.equal(move.ok, false, "an already received purchase cannot change warehouse");
     assert.deepEqual(await stock(), [200, 150]);
+    const receiptSource = { sourceType: "purchase_order", sourceId: whole.id };
+    const before = await db.inboundRecord.findFirstOrThrow({ where: receiptSource });
+    assert.ok((await persistPurchaseOrder({ ...row, itemCode: correctedCode })).ok);
+    assert.deepEqual(await stock(), [200, 50]);
+    assert.deepEqual(await stock(correctedCode), [0, 120], "convert using the corrected material's packs per ton");
+    const after = await db.inboundRecord.findFirstOrThrow({ where: receiptSource });
+    assert.equal(after.code, correctedCode);
+    assert.deepEqual(after.createdAt, before.createdAt);
+    assert.equal((await persistPurchaseOrder({ ...row, itemCode: correctedCode })).ok, false, "a stale retry cannot duplicate stock");
+    row = (await readPurchaseOrders(filter)).data.find((r) => r.id === whole.id)!;
+    assert.ok((await persistPurchaseOrder({ ...row, itemCode: code })).ok);
+    assert.deepEqual(await stock(), [200, 150]);
+    assert.deepEqual(await stock(correctedCode), [0, 0]);
+    row = (await readPurchaseOrders(filter)).data.find((r) => r.id === whole.id)!;
     assert.ok((await persistPurchaseOrder({ ...row, arrivalDate: "", status: "unfinished" })).ok);
     assert.deepEqual(await stock(), [200, 50], "whole receipt rollback removes only Honghai stock");
 
@@ -84,12 +101,31 @@ test("receipts, whole and scheduled purchase arrivals, shipments and reversals s
     await db.purchaseOrder.update({ where: { id: whole.id }, data: { arrivalDate: new Date("2000-01-04") } });
     await Promise.all([readPurchaseOrders(filter), readPurchaseOrders(filter)]);
     assert.deepEqual(await stock(), [300, 50]);
+    row = (await readPurchaseOrders(filter)).data.find((r) => r.id === whole.id)!;
+    assert.ok((await removePurchaseOrder(whole.id, row.updatedAt)).ok);
+    assert.deepEqual(await stock(), [200, 50], "deleting a received order only reverses its own warehouse receipt");
+
+    const fifoPurchase = await persistPurchaseOrder({ ...purchase, itemCode: fifoCode, arrivalDate: "2000-01-05" }); assert.ok(fifoPurchase.ok);
+    const fifoOrder = await persistCustomerOrder({ ...order, items: [{ ...order.items[0], code: fifoCode, packCount: 10 }] }); assert.ok(fifoOrder.ok);
+    assert.ok((await shipCustomerOrder(fifoOrder.id)).ok);
+    assert.deepEqual(await stock(fifoCode), [0, 70]);
+    const received = (await readPurchaseOrders(filter)).data.find((r) => r.id === fifoPurchase.id)!;
+    const corrected = await persistPurchaseOrder({ ...received, itemCode: correctedCode });
+    assert.equal(corrected.ok, false);
+    if (!corrected.ok) assert.match(corrected.message, /已有出库扣减/);
+    assert.equal((await readPurchaseOrders(filter)).data.find((r) => r.id === fifoPurchase.id)?.itemCode, fifoCode);
+    assert.deepEqual(await stock(correctedCode), [0, 0]);
+    const canceled = await persistPurchaseOrder({ ...received, status: "unfinished" });
+    assert.equal(canceled.ok, false);
+    if (!canceled.ok) assert.match(canceled.message, /已有出库扣减/);
+    assert.equal((await readPurchaseOrders(filter)).data.find((r) => r.id === fifoPurchase.id)?.status, "finished");
+    assert.deepEqual(await stock(fifoCode), [0, 70], "a rejected reversal preserves the order and its remaining stock");
   } finally {
     await db.customerOrder.deleteMany({ where: { customerCode: marker } });
     await db.receiverHistory.deleteMany({ where: { customerCode: marker } });
     await db.purchaseOrder.deleteMany({ where: { supplier: marker } });
-    await db.inboundRecord.deleteMany({ where: { code: { in: [code, absent] } } });
-    await db.material.deleteMany({ where: { code: { in: [code, absent] } } });
+    await db.inboundRecord.deleteMany({ where: { code: { in: [code, absent, fifoCode, correctedCode] } } });
+    await db.material.deleteMany({ where: { code: { in: [code, absent, fifoCode, correctedCode] } } });
     await db.$disconnect();
   }
 });

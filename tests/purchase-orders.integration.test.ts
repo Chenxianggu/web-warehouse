@@ -7,11 +7,13 @@ import { persistPurchaseOrder, readPurchaseOrders, addPurchaseDelivery, removePu
 import { emptyPurchaseFilter } from "../src/features/purchase-orders/schema";
 test("purchase receipts, scheduled batches, reversal, filtering and concurrent arrivals remain consistent", { skip: process.env.RUN_DATABASE_TESTS !== "1" }, async () => {
   const db = getPrisma(); const marker = `potest-${randomUUID().slice(0, 12)}`; const code = marker + "-A";
+  const correctedCode = marker + "-B";
   const input = { id: null, updatedAt: null, orderDate: "2098-01-01", supplier: marker, itemCode: code, category: marker, quantity: 20, unitPrice: 8000, taxIncluded: true, remittanceInCompany: "入", remittanceOutCompany: "出", remittanceDate: "2000-01-01", arrivalDate: "", deliveryInfo: "自提", status: "unfinished", remark: "测试" };
   const filter = { ...emptyPurchaseFilter, supplier: marker };
-  const stock = async () => Number((await db.inboundRecord.aggregate({ where: { code }, _sum: { packCount: true } }))._sum.packCount || 0);
+  const stock = async (itemCode = code) => Number((await db.inboundRecord.aggregate({ where: { code: itemCode }, _sum: { packCount: true } }))._sum.packCount || 0);
   try {
     await db.material.create({ data: { code, name: "塑料测试", packsPerTon: 50 } });
+    await db.material.create({ data: { code: correctedCode, name: "修正塑料", packsPerTon: 60 } });
     const saved = await persistPurchaseOrder(input); assert.ok(saved.ok); assert.equal(await stock(), 0);
     const past = await addPurchaseDelivery({ orderId: saved.id, deliveryDate: "2000-01-05", quantity: 5 }); assert.ok(past.ok); assert.equal(await stock(), 250);
     assert.equal(past.record.effectiveStatus, "unfinished");
@@ -19,22 +21,46 @@ test("purchase receipts, scheduled batches, reversal, filtering and concurrent a
     assert.equal((await addPurchaseDelivery({ orderId: saved.id, deliveryDate: "2098-02-02", quantity: .001 })).ok, false);
     assert.equal((await readPurchaseOrders({ ...filter, status: "unfinished" })).total, 1);
     assert.equal((await persistPurchaseOrder({ ...future.record, quantity: 19 })).ok, false);
+    assert.ok((await persistPurchaseOrder({ ...future.record, itemCode: correctedCode })).ok);
+    assert.equal(await stock(), 0);
+    assert.equal(await stock(correctedCode), 300, "only a previously received batch moves immediately");
     const futureId = future.record.deliveries.find((d) => !d.synced)!.id;
     await db.purchaseOrderDelivery.update({ where: { id: futureId }, data: { deliveryDate: new Date("2000-01-10") } });
     await Promise.all([readPurchaseOrders(filter), readPurchaseOrders(filter)]);
+    assert.equal(await stock(correctedCode), 1200, "the pending batch arrives under the corrected code");
+    const corrected = (await readPurchaseOrders(filter)).data[0];
+    const futureReceipt = await db.inboundRecord.findFirstOrThrow({ where: { sourceType: "purchase_delivery", sourceId: futureId } });
+    await db.inboundRecord.update({ where: { id: futureReceipt.id }, data: { packCount: { decrement: 1 } } });
+    const blockedDelete = await removePurchaseOrder(saved.id, corrected.updatedAt);
+    assert.equal(blockedDelete.ok, false);
+    if (!blockedDelete.ok) assert.match(blockedDelete.message, /已有出库扣减/);
+    assert.equal(await db.purchaseOrderDelivery.count({ where: { orderId: saved.id } }), 2);
+    assert.equal(await stock(correctedCode), 1199, "deletion cannot reverse only some of the received batches");
+    assert.equal((await persistPurchaseOrder({ ...corrected, itemCode: code })).ok, false);
+    assert.equal(await stock(), 0);
+    assert.equal(await stock(correctedCode), 1199, "a consumed batch blocks the correction of every batch");
+    await db.inboundRecord.update({ where: { id: futureReceipt.id }, data: { packCount: futureReceipt.packCount } });
+    assert.ok((await persistPurchaseOrder({ ...corrected, itemCode: code })).ok);
+    assert.equal(await stock(correctedCode), 0);
     assert.equal(await stock(), 1000, "repeated and concurrent arrival sync must not duplicate stock");
     const page = await readPurchaseOrders({ ...filter, status: "finished", date: input.orderDate, category: marker, arrivalDate: "2000-01-10", itemCode: code });
     assert.equal(page.total, 1); assert.equal(page.data[0].deliverySum, 20); assert.equal(page.data[0].arrivalDate, "2000-01-10");
+    assert.ok((await persistPurchaseOrder({ ...page.data[0], status: "unfinished", arrivalDate: "" })).ok);
+    assert.equal((await readPurchaseOrders(filter)).data[0].effectiveStatus, "finished", "received batches determine order status");
+    assert.equal(await stock(), 1000);
     const receipt = await db.inboundRecord.findFirstOrThrow({ where: { sourceType: "purchase_delivery", sourceId: futureId } });
     assert.equal(Number(receipt.inboundUnitPrice), 8000); assert.equal(receipt.taxIncluded, true);
     const removed = await removePurchaseDelivery(saved.id, futureId); assert.ok(removed.ok); assert.equal(await stock(), 250); assert.equal(removed.record.effectiveStatus, "unfinished");
     assert.equal((await removePurchaseDelivery(saved.id, futureId)).ok, false);
-    assert.ok((await removePurchaseOrder(saved.id, removed.record.updatedAt)).ok); assert.equal(await stock(), 250, "reference order deletion retains previously received stock");
+    assert.ok((await removePurchaseOrder(saved.id, removed.record.updatedAt)).ok); assert.equal(await stock(), 250, "partially received orders retain previously received stock");
 
     const whole = await persistPurchaseOrder({ ...input, arrivalDate: "2000-01-01", quantity: 2 }); assert.ok(whole.ok); assert.equal(await stock(), 350);
     const wholeRow = (await readPurchaseOrders(filter)).data[0];
-    const reverted = await persistPurchaseOrder({ ...wholeRow, arrivalDate: "", status: "unfinished", taxIncluded: false }); assert.ok(reverted.ok); assert.equal(await stock(), 250);
+    const reverted = await persistPurchaseOrder({ ...wholeRow, status: "unfinished", taxIncluded: false }); assert.ok(reverted.ok); assert.equal(await stock(), 250);
     const untaxed = (await readPurchaseOrders(filter)).data[0]; assert.equal(untaxed.remittanceInCompany, ""); assert.equal(untaxed.remittanceDate, "");
+    assert.equal(untaxed.effectiveStatus, "unfinished");
+    assert.equal(untaxed.arrivalDate, "");
+    assert.equal(await stock(), 250, "reloading must not reapply a canceled receipt");
     assert.equal((await persistPurchaseOrder(wholeRow)).ok, false, "stale edits cannot overwrite a newer save");
     await db.purchaseOrder.update({ where: { id: whole.id }, data: { arrivalDate: new Date("2000-01-02") } });
     await Promise.all([readPurchaseOrders(filter), readPurchaseOrders(filter)]); assert.equal(await stock(), 350);
@@ -43,11 +69,29 @@ test("purchase receipts, scheduled batches, reversal, filtering and concurrent a
     const pending = await addPurchaseDelivery({ orderId: whole.id, deliveryDate: "2098-01-04", quantity: 1 }); assert.ok(pending.ok);
     const pendingId = pending.record.deliveries.find((d) => !d.synced)!.id;
     assert.ok((await removePurchaseDelivery(whole.id, pendingId)).ok); assert.equal(await stock(), 300, "deleting a pending batch does not affect stock");
+
+    const completed = await persistPurchaseOrder({ ...input, quantity: 2, warehouse: "HONGHAI" });
+    assert.ok(completed.ok);
+    const firstBatch = await addPurchaseDelivery({ orderId: completed.id, deliveryDate: "2000-01-11", quantity: .5 });
+    assert.ok(firstBatch.ok);
+    const lastBatch = await addPurchaseDelivery({ orderId: completed.id, deliveryDate: "2000-01-12", quantity: 1.5 });
+    assert.ok(lastBatch.ok);
+    assert.equal(lastBatch.record.effectiveStatus, "finished");
+    assert.equal(await stock(), 400);
+    assert.equal((await removePurchaseOrder(completed.id, firstBatch.record.updatedAt)).ok, false, "a stale delete cannot remove newly received stock");
+    assert.equal(await stock(), 400);
+    assert.ok((await removePurchaseOrder(completed.id, lastBatch.record.updatedAt)).ok);
+    assert.equal(await db.purchaseOrder.findUnique({ where: { id: completed.id } }), null);
+    assert.equal(await db.purchaseOrderDelivery.count({ where: { orderId: completed.id } }), 0);
+    assert.equal(await stock(), 300, "deletion reverses both posted batches without touching unrelated stock");
+    assert.equal((await removePurchaseOrder(completed.id, lastBatch.record.updatedAt)).ok, false);
+    assert.equal(await stock(), 300);
     await db.purchaseOrder.createMany({ data: Array.from({ length: 10 }, () => ({ orderDate: new Date(input.orderDate), itemCode: code, supplier: marker, quantity: 1, category: marker })) });
     assert.equal((await readPurchaseOrders({ ...filter, page: 99, pageSize: 10 })).page, 2);
     assert.equal((await readPurchaseOrders(filter, true)).data.length, 11);
   } finally {
     await db.purchaseOrder.deleteMany({ where: { supplier: marker } });
-    await db.inboundRecord.deleteMany({ where: { code } }); await db.material.deleteMany({ where: { code } }); await db.$disconnect();
+    const materials = { code: { in: [code, correctedCode] } };
+    await db.inboundRecord.deleteMany({ where: materials }); await db.material.deleteMany({ where: materials }); await db.$disconnect();
   }
 });

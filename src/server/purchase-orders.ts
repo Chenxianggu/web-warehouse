@@ -1,14 +1,16 @@
 import { businessTransaction, type AuditActor } from "@/server/audit";
 import { getPrisma } from "@/server/db";
-import type { Warehouse } from "@/features/inventory/warehouse";
-
-import { Prisma } from "@/generated/prisma/client";
+import { Prisma, type InboundRecord } from "@/generated/prisma/client";
 import { shanghaiToday } from "@/features/customer-orders/schema";
 import { purchaseFilterSchema, purchaseInputSchema, deliveryInputSchema, deliveryStatus, type PurchaseFilter, type PurchasePage } from "@/features/purchase-orders/schema";
 
 const auditTransaction = businessTransaction("采购到货");
 
 type Row = Prisma.PurchaseOrderGetPayload<{ include: { deliveries: true } }>;
+type ReceiptOrder = Pick<Row, "itemCode" | "quantity" | "unitPrice" | "taxIncluded" | "warehouse">;
+type ReceiptSource = "purchase_order" | "purchase_delivery";
+type PostedReceipt = Pick<InboundRecord, "sourceId" | "packCount" | "originalPackCount" | "createdAt" | "warehouse">;
+
 function serialize(row: Row, today = shanghaiToday()) {
   const due = row.deliveries.filter((d) => d.deliveryDate.toISOString().slice(0, 10) <= today);
   const deliverySum = due.reduce((sum, d) => sum.add(d.quantity), new Prisma.Decimal(0)).toNumber();
@@ -30,18 +32,93 @@ async function lockPurchases(tx: Prisma.TransactionClient) {
 async function lockStock(tx: Prisma.TransactionClient, code: string) {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(73812, hashtext(${code.trim().toLowerCase()}))::text`;
 }
-async function inbound(tx: Prisma.TransactionClient, row: { itemCode: string; quantity: Prisma.Decimal; unitPrice: Prisma.Decimal; taxIncluded: boolean; warehouse: Warehouse }, sourceType: string, sourceId: number) {
+function receiptPackCount(quantity: Prisma.Decimal, packsPerTon?: number) {
+  return Math.round(Number(quantity) * (packsPerTon || 40));
+}
+async function inbound(tx: Prisma.TransactionClient, row: ReceiptOrder, sourceType: ReceiptSource, sourceId: number, createdAt?: Date) {
   await lockStock(tx, row.itemCode);
   const material = await tx.material.findFirst({ where: { code: { equals: row.itemCode, mode: "insensitive" } } });
-  const packs = Math.round(Number(row.quantity) * (material?.packsPerTon || 40));
+  const packs = receiptPackCount(row.quantity, material?.packsPerTon);
   if (packs <= 0) return;
   const name = material?.name || row.itemCode;
   if (!material) await tx.material.create({ data: { code: row.itemCode, name } });
-  await tx.inboundRecord.create({ data: { code: row.itemCode, name, packCount: packs, inboundUnitPrice: row.unitPrice, taxIncluded: row.taxIncluded, warehouse: row.warehouse, sourceType, sourceId } });
+  await tx.inboundRecord.create({ data: { code: row.itemCode, name, packCount: packs, originalPackCount: packs, inboundUnitPrice: row.unitPrice, taxIncluded: row.taxIncluded, warehouse: row.warehouse, sourceType, sourceId, ...(createdAt && { createdAt }) } });
 }
-async function rollbackInbound(tx: Prisma.TransactionClient, code: string, sourceType: string, sourceId: number) {
-  await lockStock(tx, code);
-  await tx.inboundRecord.deleteMany({ where: { sourceType, sourceId } });
+async function lockPostedReceipts(tx: Prisma.TransactionClient, sourceType: ReceiptSource, sourceIds: number[], newCode?: string) {
+  const where = { sourceType, sourceId: { in: sourceIds } };
+  const linked = await tx.inboundRecord.findMany({ where, select: { code: true } });
+  const codes = [...new Set([...linked.map(({ code }) => code), ...(newCode ? [newCode] : [])].map((code) => code.trim().toLowerCase()))].sort();
+  for (const code of codes) await lockStock(tx, code);
+  // Manual receipt deletion does not take an advisory stock lock.
+  const receipts = await tx.$queryRaw<PostedReceipt[]>`
+    SELECT source_id AS "sourceId", pack_count AS "packCount", original_pack_count AS "originalPackCount",
+      created_at AS "createdAt", warehouse
+    FROM inbound_records
+    WHERE source_type = ${sourceType} AND source_id IN (${Prisma.join(sourceIds)})
+    ORDER BY id FOR UPDATE
+  `;
+  return { where, receipts };
+}
+function receiptRollbackError(receipts: PostedReceipt[]) {
+  for (const receipt of receipts) {
+    if (receipt.originalPackCount === null) return "无法核对这笔历史入库的原始包数，请先核对出入库记录";
+    if (!receipt.packCount.equals(receipt.originalPackCount)) return "这笔入库已有出库扣减，请先核对相关出库记录";
+  }
+  return null;
+}
+async function rollbackInbound(tx: Prisma.TransactionClient, sourceType: ReceiptSource, sourceId: number) {
+  const { where, receipts } = await lockPostedReceipts(tx, sourceType, [sourceId]);
+  const message = receiptRollbackError(receipts);
+  if (message) return message;
+  await tx.inboundRecord.deleteMany({ where });
+  return null;
+}
+async function validateReceiptCorrection(
+  tx: Prisma.TransactionClient,
+  itemCode: string,
+  sources: Pick<Row, "id" | "quantity">[],
+  receipts: PostedReceipt[],
+) {
+  const message = receiptRollbackError(receipts);
+  if (message) return message;
+
+  const receiptIds = new Set(receipts.map((receipt) => receipt.sourceId));
+  if (receiptIds.size !== receipts.length) return "发现重复的入库流水，请先核对出入库记录";
+  const missing = sources.filter(({ id }) => !receiptIds.has(id));
+  if (missing.length) {
+    const material = await tx.material.findFirst({
+      where: { code: { equals: itemCode, mode: "insensitive" } },
+      select: { packsPerTon: true },
+    });
+    // Receipts that originally rounded to zero do not have an inbound row.
+    if (missing.some(({ quantity }) => receiptPackCount(quantity, material?.packsPerTon) > 0)) {
+      return "找不到对应的原入库流水，请先核对出入库记录";
+    }
+  }
+  return null;
+}
+async function replaceInboundMaterial(tx: Prisma.TransactionClient, current: Row, next: ReceiptOrder) {
+  const isBatched = current.deliveries.length > 0;
+  const sources = isBatched ? current.deliveries.filter((delivery) => delivery.synced)
+    : current.status === "finished" ? [current] : [];
+  if (!sources.length) return null;
+
+  const sourceType = isBatched ? "purchase_delivery" : "purchase_order";
+  const { where, receipts } = await lockPostedReceipts(tx, sourceType, sources.map(({ id }) => id), next.itemCode);
+  const message = await validateReceiptCorrection(tx, current.itemCode, sources, receipts);
+  if (message) return message;
+
+  const receiptBySource = new Map(receipts.map((receipt) => [receipt.sourceId, receipt]));
+  await tx.inboundRecord.deleteMany({ where });
+  for (const source of sources) {
+    const receipt = receiptBySource.get(source.id);
+    await inbound(tx, {
+      ...next,
+      quantity: isBatched ? source.quantity : next.quantity,
+      warehouse: receipt?.warehouse ?? next.warehouse,
+    }, sourceType, source.id, receipt?.createdAt);
+  }
+  return null;
 }
 async function syncDue(tx: Prisma.TransactionClient, today: string) {
   const rows = await tx.purchaseOrder.findMany({ where: { OR: [
@@ -62,13 +139,16 @@ async function syncDue(tx: Prisma.TransactionClient, today: string) {
     }
   }
 }
+function deliveryState(deliveries: Row["deliveries"], quantity: Prisma.Decimal, today: string) {
+  const due = deliveries.filter((d) => d.deliveryDate.toISOString().slice(0, 10) <= today);
+  const sum = due.reduce((total, d) => total.add(d.quantity), new Prisma.Decimal(0));
+  const full = due.length > 0 && sum.gte(quantity.sub(.001));
+  const last = due.map((d) => d.deliveryDate).sort((a, b) => b.getTime() - a.getTime())[0];
+  return { status: full ? "finished" : "unfinished", arrivalDate: full ? last : null };
+}
 async function updateDeliveryState(tx: Prisma.TransactionClient, id: number, today: string) {
   const row = await tx.purchaseOrder.findUniqueOrThrow({ where: { id }, include: { deliveries: true } });
-  const due = row.deliveries.filter((d) => d.deliveryDate.toISOString().slice(0, 10) <= today);
-  const sum = due.reduce((total, d) => total.add(d.quantity), new Prisma.Decimal(0));
-  const full = due.length > 0 && sum.gte(row.quantity.sub(.001));
-  const last = due.map((d) => d.deliveryDate).sort((a, b) => b.getTime() - a.getTime())[0];
-  await tx.purchaseOrder.update({ where: { id }, data: { status: full ? "finished" : "unfinished", arrivalDate: full ? last : null } });
+  await tx.purchaseOrder.update({ where: { id }, data: deliveryState(row.deliveries, row.quantity, today) });
 }
 export async function readPurchaseOrders(input: PurchaseFilter, all = false): Promise<PurchasePage> {
   const filter = purchaseFilterSchema.parse(input); const today = shanghaiToday(); const db = getPrisma();
@@ -107,16 +187,30 @@ export async function persistPurchaseOrder(input: unknown, actor?: AuditActor) {
       if (received) return { ok: false as const, message: "已有入库记录，不能修改入库仓库" };
     }
     if (current?.deliveries.length && current.deliveries.reduce((s, d) => s.add(d.quantity), new Prisma.Decimal(0)).gt(fields.quantity)) return { ok: false as const, message: "订货数量不能小于已登记分批总量" };
-    if (current?.deliveries.some((d) => d.synced) && current.itemCode !== fields.itemCode) return { ok: false as const, message: "已有分批入库，不能修改货号" };
-    const status = fields.arrivalDate && fields.arrivalDate <= shanghaiToday() ? "finished" : fields.status;
-    const data = { ...fields, orderDate: new Date(fields.orderDate), arrivalDate: fields.arrivalDate ? new Date(fields.arrivalDate) : null, status,
-      remittanceInCompany: fields.taxIncluded ? fields.remittanceInCompany || null : null, remittanceOutCompany: fields.taxIncluded ? fields.remittanceOutCompany || null : null,
-      remittanceDate: fields.taxIncluded && fields.remittanceDate ? new Date(fields.remittanceDate) : null, amount: new Prisma.Decimal(fields.quantity).mul(fields.unitPrice).toDecimalPlaces(2) };
-    const row = id ? await tx.purchaseOrder.update({ where: { id }, data }) : await tx.purchaseOrder.create({ data });
-    if (!current?.deliveries.length) {
-      if (status === "finished" && current?.status !== "finished") await inbound(tx, row, "purchase_order", row.id);
-      if (status === "unfinished" && current?.status === "finished") await rollbackInbound(tx, current.itemCode, "purchase_order", row.id);
+    const today = shanghaiToday();
+    const cancelWholeReceipt = current?.status === "finished" && fields.status === "unfinished";
+    const arrivalDate = cancelWholeReceipt && fields.arrivalDate <= today ? "" : fields.arrivalDate;
+    const deliveries = current?.deliveries ?? [];
+    const quantity = new Prisma.Decimal(fields.quantity);
+    const unitPrice = new Prisma.Decimal(fields.unitPrice);
+    const state = deliveries.length
+      ? deliveryState(deliveries, quantity, today)
+      : {
+          status: arrivalDate && arrivalDate <= today ? "finished" : fields.status,
+          arrivalDate: arrivalDate ? new Date(arrivalDate) : null,
+        };
+    if (current && !deliveries.length && current.status === "finished" && state.status === "unfinished") {
+      const message = await rollbackInbound(tx, "purchase_order", current.id);
+      if (message) return { ok: false as const, message };
+    } else if (current && current.itemCode.trim().toLowerCase() !== fields.itemCode.toLowerCase()) {
+      const message = await replaceInboundMaterial(tx, current, { ...fields, quantity, unitPrice });
+      if (message) return { ok: false as const, message };
     }
+    const data = { ...fields, ...state, orderDate: new Date(fields.orderDate),
+      remittanceInCompany: fields.taxIncluded ? fields.remittanceInCompany || null : null, remittanceOutCompany: fields.taxIncluded ? fields.remittanceOutCompany || null : null,
+      remittanceDate: fields.taxIncluded && fields.remittanceDate ? new Date(fields.remittanceDate) : null, amount: quantity.mul(unitPrice).toDecimalPlaces(2) };
+    const row = id ? await tx.purchaseOrder.update({ where: { id }, data }) : await tx.purchaseOrder.create({ data });
+    if (!deliveries.length && state.status === "finished" && current?.status !== "finished") await inbound(tx, row, "purchase_order", row.id);
     return { ok: true as const, id: row.id };
   });
 }
@@ -133,7 +227,10 @@ export async function addPurchaseDelivery(input: unknown, actor?: AuditActor) {
     if (total.add(quantity).gt(row.quantity)) return { ok: false as const, message: `已录${total}吨，本次${quantity}吨，超过订货总量${row.quantity}吨` };
     // Converting a whole-order receipt to batches removes that receipt first.
     // Otherwise recording the same goods as batches would double stock.
-    if (!row.deliveries.length && row.status === "finished") await rollbackInbound(tx, row.itemCode, "purchase_order", row.id);
+    if (!row.deliveries.length && row.status === "finished") {
+      const message = await rollbackInbound(tx, "purchase_order", row.id);
+      if (message) return { ok: false as const, message };
+    }
     const synced = deliveryDate <= shanghaiToday();
     const delivery = await tx.purchaseOrderDelivery.create({ data: { orderId, deliveryDate: new Date(deliveryDate), quantity, synced } });
     if (synced) await inbound(tx, { ...row, quantity: new Prisma.Decimal(quantity) }, "purchase_delivery", delivery.id);
@@ -149,7 +246,10 @@ export async function removePurchaseDelivery(orderId: number, deliveryId: number
     const d = await tx.purchaseOrderDelivery.findFirst({ where: { id: deliveryId, orderId }, include: { order: true } });
     if (!d) return { ok: false as const, message: "分批记录已删除" };
     if (updatedAt && d.order.updatedAt.toISOString() !== updatedAt) return { ok: false as const, message: "记录已发生变化，请关闭编辑并刷新后重试" };
-    if (d.synced) await rollbackInbound(tx, d.order.itemCode, "purchase_delivery", d.id);
+    if (d.synced) {
+      const message = await rollbackInbound(tx, "purchase_delivery", d.id);
+      if (message) return { ok: false as const, message };
+    }
     await tx.purchaseOrderDelivery.delete({ where: { id: d.id } });
     await updateDeliveryState(tx, orderId, shanghaiToday());
     return { ok: true as const, record: serialize(await tx.purchaseOrder.findUniqueOrThrow({ where: { id: orderId }, include: { deliveries: { orderBy: [{ deliveryDate: "asc" }, { id: "asc" }] } } })) };
@@ -159,9 +259,25 @@ export async function removePurchaseOrder(id: number, updatedAt: string, actor?:
   if (!Number.isSafeInteger(id) || id < 1 || !Number.isFinite(Date.parse(updatedAt))) return { ok: false as const, message: "订货记录不存在" };
   return auditTransaction(actor, async (tx) => {
     await lockPurchases(tx);
-    // Reference deletion removes the order and batches, retaining warehouse
-    // receipts. Deleting a single batch above explicitly reverses its receipt.
-    const result = await tx.purchaseOrder.deleteMany({ where: { id, updatedAt: new Date(updatedAt) } });
-    return result.count ? { ok: true as const } : { ok: false as const, message: "记录已发生变化，请刷新后重试" };
+    const version = { id, updatedAt: new Date(updatedAt) };
+    const order = await tx.purchaseOrder.findUnique({ where: version, include: { deliveries: true } });
+    if (!order) return { ok: false as const, message: "记录已发生变化，请刷新后重试" };
+
+    const isBatched = order.deliveries.length > 0;
+    const postedDeliveries = order.deliveries.filter((delivery) => delivery.synced);
+    const receivedTons = postedDeliveries.reduce((total, delivery) => total.add(delivery.quantity), new Prisma.Decimal(0));
+    const status = deliveryStatus(Number(order.quantity), receivedTons.toNumber(), isBatched ? "unfinished" : order.status);
+    if (status === "finished") {
+      const sourceType = isBatched ? "purchase_delivery" : "purchase_order";
+      const sourceIds = isBatched ? order.deliveries.map(({ id }) => id) : [order.id];
+      const postedSources = isBatched ? postedDeliveries : [order];
+      const { where, receipts } = await lockPostedReceipts(tx, sourceType, sourceIds);
+      const message = await validateReceiptCorrection(tx, order.itemCode, postedSources, receipts);
+      if (message) return { ok: false as const, message };
+      await tx.inboundRecord.deleteMany({ where });
+    }
+
+    await tx.purchaseOrder.delete({ where: version });
+    return { ok: true as const };
   });
 }
